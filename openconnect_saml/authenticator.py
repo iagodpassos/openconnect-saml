@@ -1,5 +1,10 @@
+import contextlib
+import os
 import socket
 import ssl
+import sys
+import uuid
+from pathlib import Path
 from urllib.parse import urljoin
 
 import attr
@@ -17,6 +22,59 @@ HEADLESS_MODE = "headless"
 CHROME_MODE = "chrome"
 
 logger = structlog.get_logger()
+
+APP_NAME = "openconnect-saml"
+
+
+def _device_platform():
+    if sys.platform == "win32":
+        return "win"
+    if sys.platform == "darwin":
+        return "mac-intel"
+    return "linux-64" if sys.maxsize > 2**32 else "linux"
+
+
+def _device_id_path():
+    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(base) / APP_NAME / "device-id"
+
+
+def _read_device_id(path):
+    try:
+        return str(uuid.UUID(path.read_text(encoding="ascii").strip()))
+    except (OSError, UnicodeError, ValueError):
+        return None
+
+
+def _get_or_create_device_id():
+    path = _device_id_path()
+    if device_id := _read_device_id(path):
+        return device_id
+
+    device_id = str(uuid.uuid4())
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            with path.open("x", encoding="ascii") as device_id_file:
+                device_id_file.write(device_id)
+        except FileExistsError:
+            # Another process may have created it after the first read.
+            existing_device_id = _read_device_id(path)
+            if existing_device_id:
+                device_id = existing_device_id
+            else:
+                path.write_text(device_id, encoding="ascii")
+        with contextlib.suppress(OSError):
+            path.chmod(0o600)
+        logger.info("Created persistent device identity", path=path)
+        return device_id
+    except OSError as exc:
+        logger.warning(
+            "Cannot persist device identity; using ephemeral identity",
+            path=path,
+            error=str(exc),
+        )
+        return device_id
 
 
 class Authenticator:
@@ -51,6 +109,8 @@ class Authenticator:
         self.verify_tls = verify_tls
         self.allowed_hosts = allowed_hosts
         self.auth_script = auth_script
+        self.device_id = _get_or_create_device_id()
+        self.device_platform = _device_platform()
         self.session = create_http_session(
             proxy, version, ssl_legacy=ssl_legacy, verify_tls=verify_tls
         )
@@ -119,7 +179,14 @@ class Authenticator:
         logger.debug("Auth target url", url=self.host.vpn_url)
 
     def _start_authentication(self, no_cert=False):
-        request = _create_auth_init_request(self.host, self.host.vpn_url, self.version, no_cert)
+        request = _create_auth_init_request(
+            self.host,
+            self.host.vpn_url,
+            self.version,
+            self.device_id,
+            self.device_platform,
+            no_cert,
+        )
         # Never log raw auth bodies at DEBUG: the request/response envelopes
         # carry SAML/auth material and (in the finish step) the VPN session
         # token. Logging them verbatim at --log-level DEBUG would write
@@ -184,7 +251,12 @@ class Authenticator:
 
     def _complete_authentication(self, auth_request_response, sso_token):
         request = _create_auth_finish_request(
-            self.host, auth_request_response, sso_token, self.version
+            self.host,
+            auth_request_response,
+            sso_token,
+            self.version,
+            self.device_id,
+            self.device_platform,
         )
         # The finish request embeds the SSO token and the finish response
         # carries the VPN *session token* — logging either verbatim at DEBUG
@@ -286,7 +358,7 @@ def create_probe_session(proxy, ssl_legacy=False, verify_tls=True):
 E = objectify.ElementMaker(annotate=False)
 
 
-def _create_auth_init_request(host, url, version, no_cert=False):
+def _create_auth_init_request(host, url, version, device_id, device_platform, no_cert=False):
     ConfigAuth = getattr(E, "config-auth")
     Version = E.version
     DeviceId = getattr(E, "device-id")
@@ -299,7 +371,7 @@ def _create_auth_init_request(host, url, version, no_cert=False):
     root = ConfigAuth(
         {"client": "vpn", "type": "init", "aggregate-auth-version": "2"},
         Version({"who": "vpn"}, version),
-        DeviceId("linux-64"),
+        DeviceId({"unique-id": device_id}, device_platform),
         GroupSelect(host.name),
         GroupAccess(url),
         Capabilities(AuthMethod("single-sign-on-v2")),
@@ -468,7 +540,7 @@ class AuthCompleteResponse:
     server_cert_hash = attr.ib(converter=str)
 
 
-def _create_auth_finish_request(host, auth_info, sso_token, version):
+def _create_auth_finish_request(host, auth_info, sso_token, version, device_id, device_platform):
     hostname = socket.gethostname()
 
     ConfigAuth = getattr(E, "config-auth")
@@ -482,7 +554,10 @@ def _create_auth_finish_request(host, auth_info, sso_token, version):
     root = ConfigAuth(
         {"client": "vpn", "type": "auth-reply", "aggregate-auth-version": "2"},
         Version({"who": "vpn"}, version),
-        DeviceId({"computer-name": hostname}, "linux-64"),
+        DeviceId(
+            {"computer-name": hostname, "unique-id": device_id},
+            device_platform,
+        ),
         SessionToken(),
         SessionId(),
         auth_info.opaque,

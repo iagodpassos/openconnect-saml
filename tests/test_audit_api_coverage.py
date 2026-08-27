@@ -644,9 +644,19 @@ class TestAuthXMLBuilders:
 
         host = MagicMock()
         host.name = "GroupA"
-        xml_bytes = _create_auth_init_request(host, "https://vpn.example.com", "4.10", no_cert=True)
+        xml_bytes = _create_auth_init_request(
+            host,
+            "https://vpn.example.com",
+            "4.10",
+            "4ba57b2f-9ec7-49c9-84a4-842444860ddb",
+            "win",
+            no_cert=True,
+        )
         tree = etree.fromstring(xml_bytes)
         assert tree.find("client-cert-fail") is not None
+        device = tree.find("device-id")
+        assert device.text == "win"
+        assert device.get("unique-id") == "4ba57b2f-9ec7-49c9-84a4-842444860ddb"
 
     def test_create_auth_init_request_with_cert(self):
         """_create_auth_init_request does NOT include client-cert-fail by default."""
@@ -657,13 +667,18 @@ class TestAuthXMLBuilders:
         host = MagicMock()
         host.name = "GroupB"
         xml_bytes = _create_auth_init_request(
-            host, "https://vpn.example.com", "4.10", no_cert=False
+            host,
+            "https://vpn.example.com",
+            "4.10",
+            "de3b2b6f-09df-47f8-bb01-a802289d1613",
+            "mac-intel",
+            no_cert=False,
         )
         tree = etree.fromstring(xml_bytes)
         assert tree.find("client-cert-fail") is None
 
-    def test_create_auth_finish_request(self):
-        """_create_auth_finish_request embeds the sso_token."""
+    def test_create_auth_finish_request(self, monkeypatch):
+        """_create_auth_finish_request embeds the token and device identity."""
         from lxml import etree, objectify
 
         from openconnect_saml.authenticator import _create_auth_finish_request
@@ -676,11 +691,23 @@ class TestAuthXMLBuilders:
         auth_info = MagicMock()
         auth_info.opaque = opaque
 
-        xml_bytes = _create_auth_finish_request(host, auth_info, "MY-SSO-TOKEN", "4.10")
+        monkeypatch.setattr("openconnect_saml.authenticator.socket.gethostname", lambda: "work-mac")
+        xml_bytes = _create_auth_finish_request(
+            host,
+            auth_info,
+            "MY-SSO-TOKEN",
+            "4.10",
+            "de3b2b6f-09df-47f8-bb01-a802289d1613",
+            "mac-intel",
+        )
         tree = etree.fromstring(xml_bytes)
         sso = tree.find(".//sso-token")
         assert sso is not None
         assert sso.text == "MY-SSO-TOKEN"
+        device = tree.find("device-id")
+        assert device.text == "mac-intel"
+        assert device.get("computer-name") == "work-mac"
+        assert device.get("unique-id") == "de3b2b6f-09df-47f8-bb01-a802289d1613"
 
 
 # ---------------------------------------------------------------------------
